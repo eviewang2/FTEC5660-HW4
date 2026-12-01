@@ -1,7 +1,7 @@
-# FTEC5660 Homework 4 — Retrieval for RAG over company reports
+# FTEC5660 HW4
 
-Run: `python3 hw4.py --data-folder public_test` (needs `DEEPSEEK_API_KEY` in `.env`).
-Ablation: `python3 ablation.py --generate`.
+run: `python3 hw4.py --data-folder public_test` (need `DEEPSEEK_API_KEY` in `.env`)
+ablation: `python3 ablation.py --generate`
 
 ## Homework 4 solution
 
@@ -9,64 +9,59 @@ Ablation: `python3 ablation.py --generate`.
 
 ```mermaid
 flowchart LR
-    H[HTML document] --> M[Metadata from cover / h1 / subtitle<br/>company, fiscal_year, doc_type]
-    H --> W[Walk HTML in order<br/>h2/h3 = section title]
-    W --> T[table_to_text<br/>caption + 'row | col: value' lines]
-    W --> P[Paragraphs / lists]
-    T --> C[Chunks ≤1,500 chars<br/>one table per chunk, split by rows<br/>prose grouped by section ~1,200 chars<br/>header: company | doc type FY | section]
+    H[html doc] --> M[metadata from h1 / subtitle]
+    H --> T[table_to_text]
+    H --> P[paragraphs]
+    M --> C[chunks + header]
+    T --> C
     P --> C
-    M --> C
-    C --> I[build_index<br/>BM25 k1=1.2 b=0.5 on stemmed tokens<br/>+ chunk ids by company, doc_type, year]
-    Q[Question] --> PQ[parse_query (rules)<br/>companies, fiscal_year, doc_type]
-    PQ --> A{Abstain?<br/>unknown company /<br/>year not covered /<br/>term absent from corpus}
-    A -- yes --> E[return []  → NOT_FOUND]
-    A -- no --> TD[Target document per company<br/>doc_type, else annual report of year<br/>FY2023 → FY2024 report]
+    C --> I[BM25 index]
+    Q[question] --> PQ[parse_query]
+    PQ --> A{abstain?}
+    A -- yes --> E["[]"]
+    A -- no --> TD[pick target doc]
     I --> TD
-    TD --> R[BM25 inside target docs<br/>comparison: per company, interleaved]
-    R --> G[top-5 chunks → fixed generator]
+    TD --> R[BM25 top 5]
+    R --> G[generator]
 ```
 
-**Description.** *Parsing:* every `<table>` is turned into one line per row, `row label | column header: value | ...`, with the caption (which holds the unit) as the first line, so each number stays next to its row and year; section rows such as "Current assets" stay on their own line so they never mix with another label. *Metadata:* company, fiscal year and doc type come from the cover — the `<h1>` legal name (legal suffix and ticker stripped), "Annual Report 2025", "Full Year 2025 Earnings Conference Call" or "FY2025 results review"; a research report is recognised by its broker line. *Chunking:* the document is walked in order with h2/h3 as section titles; each table becomes its own chunk (split by rows with the caption repeated if longer than 1,500 characters), and prose is grouped within a section up to ~1,200 characters. Every chunk starts with a short contextual header (`company | doc type FY | section`) so that both BM25 and the generator know where a figure comes from. *Query parsing* is rule-based: companies are matched against the corpus company list (with a guard so that "Northgate Robotics" does not match "Northgate Robotic Systems"), unknown companies are capitalised multi-word names that are possessive or share a first word with a corpus company, brokers/auditors seen in the corpus are excluded; the year is the first `FYyyyy` or `yyyy`; the doc type follows keywords (earnings call → earnings_call; rating, target price, forecast, estimate, results review, broker name → research_report). *Retrieval:* lexical BM25 over stemmed tokens with stop words removed and a few synonyms, but scored **only inside the target document(s) of each company**: the doc type for earnings calls and research reports, otherwise the annual report of the year asked (FY2023 figures live in the FY2024 report), with the following report as a down-weighted fallback. For comparisons, each company is retrieved separately and the results are interleaved so both appear in the top 5. *Abstention:* return `[]` if a named company is not in the corpus, if the year is outside the covered range (annual reports cover FY2023–FY2025; forecasts up to FY2027), or if an annual-report question contains a content word whose stem never occurs anywhere in the corpus (e.g. "lobbying", "churn"). No LLM is used anywhere in our code, so runs are deterministic, take < 30 s, and cost nothing besides the generator.
+First I change every table into text. One row is one line, like `Revenue | 2025: 2,710.4 | 2024: 2,629.1`, and the caption is the first line because it has the unit. Then I get the company name, the year and the doc type from the top of each document. For chunking, one table is one chunk (if it is longer than 1500 characters, I cut it by rows). Normal text is put together by section. Every chunk has a small header `company | doc type FY | section`, so the generator knows where the number comes from. parse_query only uses rules and regex. It finds the company names in the question, the first year, and some keywords for the doc type (for example "earnings call", "rating", "target price", "forecast"). In retrieve, I first keep only the chunks of the company. Then I choose the right document: earnings call or research report if the question asks for it, otherwise the annual report of that year (2023 is in the FY2024 report). Then I use BM25 inside this document. For comparison questions I search each company one by one, so both companies are in the top 5. retrieve returns `[]` when the company is not in the corpus, when the year is not covered, or when the question has a word that is never in the corpus (like "lobbying"). I don't use the LLM in my code. One run only takes a few seconds.
 
 ### Ablation (public_test)
 
-Each row changes one component relative to the row above. Recall@5 is over the 46 answerable questions; Kept/Rejected as in Task 3; Accuracy is end-to-end (Task 4) with the fixed generator.
-
-| Config | Change | Recall@5 | Kept | Rejected | Task 3 score | Accuracy |
+| Config | Change | Recall@5 | Kept | Rejected | Task 3 | Accuracy |
 |---|---|---|---|---|---|---|
-| B0 | naive RAG: get_text + RecursiveCharacterTextSplitter, whitespace BM25, top-5 | 21.7% | 100.0% | 0.0% | 0.00 | 48.3% |
-| V1 | + table_to_text and section-aware chunks with a contextual header | 76.1% | 100.0% | 0.0% | 0.00 | 81.7% |
-| V2 | + tokeniser (punctuation, stemming), stop words, synonym expansion | 41.3% | 100.0% | 0.0% | 0.00 | 53.3% |
-| V3 | + metadata filtering on the companies from parse_query | 100.0% | 100.0% | 0.0% | 0.00 | 100.0% |
-| V4 | + target document from fiscal year and doc type | 100.0% | 100.0% | 0.0% | 0.00 | 100.0% |
-| V5 | + per-company retrieval for comparisons | 100.0% | 100.0% | 0.0% | 0.00 | 98.3% |
-| V6 | + abstention rules (= final hw4.py) | 100.0% | 100.0% | 100.0% | 10.00 | 100.0% |
+| B0 | naive RAG (get_text + RecursiveCharacterTextSplitter, whitespace BM25) | 21.7% | 100.0% | 0.0% | 0.00 | 48.3% |
+| V1 | + table_to_text, chunk by section, chunk header | 76.1% | 100.0% | 0.0% | 0.00 | 81.7% |
+| V2 | + better tokeniser (stemming, stop words, synonyms) | 41.3% | 100.0% | 0.0% | 0.00 | 53.3% |
+| V3 | + filter by company (parse_query) | 100.0% | 100.0% | 0.0% | 0.00 | 100.0% |
+| V4 | + choose doc by year / doc type | 100.0% | 100.0% | 0.0% | 0.00 | 100.0% |
+| V5 | + search each company separately for comparisons | 100.0% | 100.0% | 0.0% | 0.00 | 98.3% |
+| V6 | + abstention rules (final) | 100.0% | 100.0% | 100.0% | 10.00 | 100.0% |
 
-Final `hw4.py` on public_test: Task 1.1 100%, Task 1.2 100% of documents pass, Task 2.1 100%, Task 2.2 100%, recall@5 100%, kept 100% / rejected 100%, answer accuracy 100.0%.
+B0 has 48.3% accuracy but only 21.7% recall. I think this is because the generator can still find the answer in some other chunks, and for some unanswerable questions it says NOT_FOUND by itself.
 
 ### Analysis
 
-- **B0 → V1 (table_to_text + structured chunks): the largest single gain (21.7% → 76.1% recall).** With `get_text()` a table becomes a column of numbers separated from their labels, and the splitter cuts through tables, so the chunk with "Cash and cash equivalents" often does not contain its value. Keeping each value on the line of its row label and year, one table per chunk, and putting the company/doc-type header into the chunk text lets BM25 match "Northgate Robotics … cash and cash equivalents" to the right chunk.
-- **V1 → V2 (better tokeniser) lowers recall (76.1% → 41.3%) on its own.** This is instructive: the V2 query builder removes company names from the query (they are meant to be handled by the metadata filter), so without the filter BM25 no longer knows which company is asked and returns the right table of the wrong company. The tokeniser is still useful — stemming joins "borrowing"/"borrowings" and "headquartered"/"Headquarters", and punctuation-aware tokens match "2,710.4" — but only once the company is enforced by metadata. In other words, the components are not independent; lexical matching should do the *what*, metadata the *who* and *when*.
-- **V2 → V3 (metadata filtering by company): recall 100%.** BM25 cannot tell Northgate Robotics from Northgate Payments or Brightwater Software from Brightwater Energy (shared words, identical table layouts); an exact filter on the `company` metadata removes the whole class of wrong-company errors.
-- **V3 → V4 (target document by year and doc type)** leaves recall unchanged on this set (the right chunk was already in the top 5) but changes *what else* is in the top 5: without it the context mixes the FY2024 and FY2025 reports, the earnings call (rounded "about USD 2.4 billion") and the research report's estimates, which gives the generator chances to pick a rounded or wrong-year figure. Restricting to the document that holds the year asked (FY2023 → FY2024 report) makes the context unambiguous; see the accuracy column.
-- **V4 → V5 (per-company retrieval for comparisons)**: with a joint filter over both companies, the five chunks can all come from one company when its tables score higher; retrieving per company and interleaving guarantees evidence for both sides.
-- **V5 → V6 (abstention)**: Task 3 goes from 0 to 10 points. All 14 unanswerable questions are caught: unknown companies (Halcyon Air Cargo, Northgate Robotic Systems, Kestrel Microdevices, Brightwater Mining, Orchid Bay Resorts) by the company check, FY2021/FY2022 by the year range, and undisclosed figures (lobbying, carbon offsets, churn, largest customer) by the "content word absent from the corpus" check — without rejecting any answerable question.
+- B0 -> V1: this is the biggest change. With get_text, a table becomes many numbers without labels, so BM25 cannot find the number for "cash and cash equivalents". One row per line fixed most of the problem.
+- V1 -> V2: recall went down (76% -> 41%). In V2 I remove the company names from the query, because I want the filter to handle them later. But there is no filter yet, so BM25 finds the right table of the wrong company. So the tokeniser only helps when it is used with V3.
+- V2 -> V3: the company filter is the most important part, recall becomes 100%. BM25 cannot tell Northgate Robotics and Northgate Payments apart, because their tables look the same.
+- V3 -> V4: no change on this test set. I thought it would help with 2024 / 2025 mistakes, but the generator already picked the right column because of the header and column names. I still keep it, because the context is cleaner (only one report).
+- V4 -> V5: accuracy dropped from 100% to 98.3%, so one question became wrong. Recall did not change, so I think the other chunks in the top 5 changed a bit and the generator answered differently. I still keep this step, because in another corpus one company could take all 5 places.
+- V5 -> V6: abstention gets the Task 3 points. Companies not in the corpus (Halcyon Air Cargo, Kestrel Microdevices, ...) are found by the company check. FY2021 and FY2022 are found by the year check. Lobbying, churn, carbon offsets and largest customer are found by the "word not in corpus" rule.
 
 ### Error analysis
 
-Remaining errors on public_test: none (see `results.csv`). Risks for the private set: (1) the absent-term abstention rule is a heuristic — an undisclosed figure described only with words that do appear elsewhere in the corpus (e.g. "largest customer" if "customer" and "largest" both occur) would not be caught, and an unusual synonym in an answerable question could cause a false rejection; an LLM answerability check on the retrieved chunks would be the next step. (2) Unknown-company detection relies on capitalisation plus a possessive or a first word shared with a corpus company; an unknown company that is neither (and appears next to a corpus company) could be missed, so the question would be answered about the other company. (3) Query parsing takes the first year in the question; a question naming two years would need decomposition.
+There are no wrong answers on public_test now (see results.csv). But some things may go wrong on the private set. The "word not in corpus" rule is quite simple. If the words of a missing item appear somewhere else, it will not reject the question. It may also reject a normal question if the question uses a strange word. Finding unknown companies depends on capital letters and "'s" or the same first word, so a very new company name may not be found. Also parse_query only takes the first year in the question.
 
 ## Reflection (Task 6)
 
-*(Draft — edit to make it yours.)*
+If everyone has a strong AI agent in ten years, I think the difference between people will not be how much work they can do. It will be their judgment and if other people can trust them. I want to be a person who can see when an answer looks wrong and check it, not just copy what the AI says. This homework is a small example of this. The LLM was fixed, and my job was to decide what it can see.
 
-In a world where everyone has a capable personal agent, I want to be someone whose judgment can be trusted: a person who knows which question is worth asking, can tell when an answer is wrong, and takes responsibility for the decision that follows. This homework is a small example — the generator was fixed, and everything that mattered was deciding what it should see and when it should say "I don't know".
+Most of my goals will still be important. I am interested in AI for health, and in this area people still need to decide what is safe and correct. I also teach maths to students. AI can give them the answer, but helping them really understand it is still a job for a person.
 
-Some of my ambitions would matter even more. I study AI and health informatics because I want evidence-based tools to reach patients and clinicians safely; agents make building easier, but someone still has to define what "correct" and "safe" mean and to check it. Teaching would also still matter. When I tutor students in maths, the goal is not the answer to the exercise, which any agent can give, but the moment the student understands it — that cannot be outsourced.
+Outside of work, I want people to know me as someone who is reliable and easy to work with, and a good friend. Some things I still want to do by myself even if AI can do them: understand the maths, train for sports (AI can't train for you), and have difficult talks with people.
 
-Beyond productivity I would like to be known as someone who is honest, patient and kind: a good teammate, a teacher who believed in his students, a person who shows up for friends and family. I am willing to struggle for things whose value lies in the struggle: understanding a proof or an algorithm myself instead of only reading the generated solution, practising a sport where the only way to improve is many hours of training, writing in my own words, and having difficult conversations with people instead of letting a tool draft them.
+Skills that will still be useful: asking good questions, knowing a field well enough to check the AI, explaining things to people, and taking responsibility. If my value is not about my work output anymore, then I think it is about what I care about and how I treat other people.
 
-The skills that stay valuable are the ones closest to people and to reality: asking good questions, domain knowledge deep enough to evaluate an agent's output, taste, the ability to explain, and the willingness to be accountable. If my value is no longer defined by what I can produce, I will define myself by what I care about, how I treat people, and what I choose to learn.
-
-What I will start doing differently tomorrow: before asking an agent, write down my own first attempt; verify every AI answer I rely on against a source; and spend more of the time agents save me with people — students, teammates, family — rather than on more output.
+What I will do from tomorrow: try a problem by myself before I ask AI, check the AI answers that I use, and spend some of the saved time with people, not only on more work.
